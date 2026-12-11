@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mute the PowerShield Defender 1600 beeper (NUT on Proxmox)</title>
+<style>
+  :root { --fg:#1d2430; --muted:#5b6575; --bg:#fbfbfc; --card:#fff; --line:#dfe3ea; --accent:#1f5fbf; --code:#0f1722; --codefg:#e6edf6; --warn:#fff4e0; --warnline:#e0a030; --ok:#e9f6ec; --okline:#4aa361; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 20px 80px; }
+  h1 { font-size: 1.7rem; margin: 0 0 6px; }
+  h2 { font-size: 1.25rem; margin: 40px 0 8px; padding-top: 18px; border-top: 1px solid var(--line); }
+  h3 { font-size: 1.02rem; margin: 24px 0 4px; }
+  p, li { max-width: 74ch; }
+  .sub { color: var(--muted); margin: 0 0 18px; }
+  .card { background: var(--card); border:1px solid var(--line); border-radius: 10px; padding: 14px 18px; margin: 14px 0; }
+  .warn { background: var(--warn); border-color: var(--warnline); }
+  .ok { background: var(--ok); border-color: var(--okline); }
+  .card p { margin: 6px 0; }
+  .codewrap { position: relative; margin: 8px 0 14px; }
+  pre { margin: 0; background: var(--code); color: var(--codefg); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font: 13.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  pre.long { max-height: 420px; overflow: auto; }
+  button.copy { position: absolute; top: 8px; right: 8px; background:#2a3646; color:#dbe6f5; border:1px solid #3a4960; border-radius:6px; padding: 3px 10px; font-size: 12px; cursor: pointer; }
+  button.copy:hover { background:#34445a; }
+  code.i { background:#eef1f6; border-radius:4px; padding: 1px 5px; font: 0.9em ui-monospace,Menlo,Consolas,monospace; }
+  .step { display:inline-block; background: var(--accent); color:#fff; border-radius: 999px; font-size: .8rem; padding: 1px 10px; margin-right: 8px; vertical-align: middle; }
+  .out { color:#9fd2a8; }
+  ul { padding-left: 1.2em; }
+  footer { margin-top: 48px; color: var(--muted); font-size: .9rem; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Mute the PowerShield Defender 1600 beeper</h1>
+<p class="sub">For a PSD1600 on USB, run through NUT on a Proxmox VE node. The beeper stays muted through a power cut, so the house is not woken by constant alarms.</p>
+
+<div class="card">
+  <p><strong>What this does.</strong> NUT will only run the beeper command for a user with permission, and a fresh install has none. The script adds a temporary user with a random password, toggles the beeper once, then puts <code class="i">/etc/nut/upsd.users</code> back exactly as it was. No password is stored or printed.</p>
+  <p><strong>Tested on</strong> one PSD1600 (NUT 2.8.1, Proxmox 9 / Debian 13, driver <code class="i">nutdrv_qx</code>, protocol Voltronic-QS). Muted, then silent on a real mains cut. It has not been tried on other units or versions.</p>
+</div>
+
+<div class="card warn">
+  <p><strong>Read this before running anything.</strong></p>
+  <ul>
+    <li>The command is a <em>toggle</em>, not "set off". The script refuses to run unless the beeper currently reads <code class="i">enabled</code>, so a second run can never turn it back on.</li>
+    <li>You lose the audible warning on a power cut. Make sure something else tells you (an email, a Home Assistant alert, a Pulse alert).</li>
+    <li>Some units re-enable the buzzer after a full power cycle, and a low-battery or fault alarm may still sound. Test it (step 4).</li>
+    <li>Run everything as <strong>root</strong>, on the Proxmox node that has the UPS USB cable plugged in. The web console shell (Node, then Shell) is fine.</li>
+  </ul>
+</div>
+
+<h2><span class="step">0</span>Install and configure NUT (skip if it already works)</h2>
+<p>Check first. If this prints values and <code class="i">ups.status: OL</code>, skip to step 1:</p>
+<div class="codewrap"><button class="copy">Copy</button><pre>upsc ups@localhost 2&gt;/dev/null | grep -E 'ups.status|battery.charge|ups.load|beeper'</pre></div>
+
+<p>Otherwise do 0a to 0g. This is the minimal standalone setup. It reads the UPS and nothing else, and it will <strong>not</strong> shut your node down on a power cut (see the end of this page).</p>
+
+<h3>0a. Confirm the USB ID</h3>
+<p>My unit showed as a Cypress USB-to-serial bridge, <code class="i">0665:5161</code>. If yours shows a different ID, use that in 0d.</p>
+<div class="codewrap"><button class="copy">Copy</button><pre>lsusb | grep -i -E '0665|cypress'</pre></div>
+
+<h3>0b. Install</h3>
+<div class="codewrap"><button class="copy">Copy</button><pre>apt update &amp;&amp; apt install -y nut</pre></div>
+
+<h3>0c. Back up the config and set standalone mode</h3>
+<div class="codewrap"><button class="copy">Copy</button><pre>cp -a /etc/nut /root/nut.bak-$(date +%Y%m%d)
+sed -i 's/^MODE=.*/MODE=standalone/' /etc/nut/nut.conf</pre></div>
+
+<h3>0d. Define the UPS</h3>
+<p>This replaces the whole file. It is the working block from my setup, minus the shutdown timings.</p>
+<div class="codewrap"><button class="copy">Copy</button><pre>cat &gt; /etc/nut/ups.conf &lt;&lt;'CONF'
+maxretry = 3
+[ups]
+  driver = nutdrv_qx
+  port = auto
+  vendorid = 0665
+  productid = 5161
+  desc = "PowerShield Defender 1600VA"
+CONF</pre></div>
+
+<h3>0e. Listen on localhost only, fix permissions</h3>
+<div class="codewrap"><button class="copy">Copy</button><pre>echo 'LISTEN 127.0.0.1 3493' &gt; /etc/nut/upsd.conf
+chown root:nut /etc/nut/ups.conf /etc/nut/upsd.conf
+chmod 640 /etc/nut/ups.conf /etc/nut/upsd.conf</pre></div>
+
+<h3>0f. Start it</h3>
+<div class="codewrap"><button class="copy">Copy</button><pre>systemctl restart nut-driver-enumerator.service
+systemctl restart nut-driver.target nut-server.service</pre></div>
+
+<h3>0g. Check it</h3>
+<div class="codewrap"><button class="copy">Copy</button><pre>sleep 5; upsc ups@localhost 2&gt;/dev/null | grep -E 'ups.status|battery.charge|ups.load|beeper'</pre></div>
+<p>Expect something like <code class="i">ups.status: OL</code> (online) and a <code class="i">ups.beeper.status</code> line. An <code class="i">Init SSL</code> line is harmless noise.</p>
+<div class="card">
+  <p><strong>If it says "Driver not connected" or "Data stale":</strong> read <code class="i">journalctl -u nut-driver@ups -n 30</code>. Usual causes are a wrong <code class="i">vendorid</code>/<code class="i">productid</code>, or the cable in a different port. On my unit the driver picked the Voltronic-QS protocol by itself, and you should see that in the journal. If it picks nothing, stop here: the script cannot help, use the front-panel button instead.</p>
+</div>
+
+<h2><span class="step">1</span>Check the UPS supports it (read-only)</h2>
+<div class="codewrap"><button class="copy">Copy</button><pre>upsc ups@localhost ups.beeper.status 2&gt;/dev/null
+upscmd -l ups@localhost 2&gt;/dev/null | grep -i beep</pre></div>
+<p>You need <code class="i">enabled</code> from the first command and <code class="i">beeper.toggle</code> from the second. If either is missing, stop: this will not work on your unit.</p>
+
+<h2><span class="step">2</span>Create the script and run it</h2>
+<p>Paste the whole block below into the root shell. It writes the file to <code class="i">/root/ups-beeper-off.sh</code>. The script defaults to a UPS named <code class="i">ups</code>; if yours has another name in <code class="i">ups.conf</code>, pass it as an argument in the run command.</p>
+<div class="codewrap"><button class="copy">Copy</button><pre class="long">cat &gt; /root/ups-beeper-off.sh &lt;&lt;'UPSBEEPER_EOF'
+#!/bin/bash
+# ups-beeper-off.sh: mute the buzzer on a UPS driven by NUT, with no standing credential.
+#
+# Written for a PowerShield Defender 1600 (PSD1600) on NUT's nutdrv_qx driver
+# (Voltronic-QS protocol), where this worked on 11 Dec 2026 (NUT 2.8.1, Proxmox 9 / Debian 13).
+# Should work for any UPS where `upscmd -l` lists beeper.toggle. Check that first (step 1).
+#
+# WHY A SCRIPT: NUT only lets a user with the right permission run an instant command, and a
+# fresh install has none. This adds a temporary upsd user (random password, never printed),
+# toggles the beeper once, then puts /etc/nut/upsd.users back exactly as it was.
+#
+# IMPORTANT: beeper.toggle FLIPS the state, it does not set it. The script refuses to run unless
+# the beeper currently reads "enabled", so a second run cannot turn it back on. To turn it back
+# on, run the toggle by hand once the user exists (see UNDO at the bottom).
+#
+# WHAT YOU NEED
+#   - The machine that runs the NUT server (upsd) and has the UPS on USB. Run as root.
+#   - NUT already working: `upsc &lt;upsname&gt;@localhost` prints values. If NUT is not installed
+#     yet, do STEP 0 below first.
+#   - systemd (the script reloads nut-server.service). Docker, Synology, QNAP and similar need
+#     their own reload step; this script will stop rather than guess.
+#
+# STEP 0: INSTALL AND CONFIGURE NUT (skip if `upsc ups@localhost` already prints values)
+#   For Proxmox VE (Debian) with the UPS on USB, on the node the cable is plugged into.
+#   Proxmox has no NUT by default. Run as root. This is the minimal standalone setup: it reads
+#   the UPS and nothing else. It does NOT shut your node down on a power cut (see the end).
+#
+#   a) Confirm the USB ID. The PSD1600 on my unit showed up as a Cypress
+#      USB-to-serial bridge, 0665:5161:
+#        lsusb | grep -i -E '0665|cypress'
+#      If yours shows a different ID, use that in vendorid/productid below.
+#   b) Install:
+#        apt update &amp;&amp; apt install -y nut
+#   c) Back up, then set standalone mode:
+#        cp -a /etc/nut /root/nut.bak-$(date +%Y%m%d)
+#        sed -i 's/^MODE=.*/MODE=standalone/' /etc/nut/nut.conf
+#   d) Define the UPS. Replace the whole file (my working block, minus the
+#      shutdown timings, which you do not need for this):
+#        cat &gt; /etc/nut/ups.conf &lt;&lt;'CONF'
+#        maxretry = 3
+#        [ups]
+#          driver = nutdrv_qx
+#          port = auto
+#          vendorid = 0665
+#          productid = 5161
+#          desc = "PowerShield Defender 1600VA"
+#        CONF
+#      Do not set offdelay/ondelay unless you also set up shutdown. With this driver ondelay
+#      must be a multiple of 60 (minutes).
+#   e) Listen on localhost only, and fix ownership and permissions of the files you edited:
+#        echo 'LISTEN 127.0.0.1 3493' &gt; /etc/nut/upsd.conf
+#        chown root:nut /etc/nut/ups.conf /etc/nut/upsd.conf
+#        chmod 640 /etc/nut/ups.conf /etc/nut/upsd.conf
+#   f) Start it:
+#        systemctl restart nut-driver-enumerator.service
+#        systemctl restart nut-driver.target nut-server.service
+#   g) Check. This must print values and "ups.status: OL" (online). Ignore an 'Init SSL' line:
+#        upsc ups@localhost 2&gt;/dev/null | grep -E 'ups.status|battery.charge|ups.load|beeper'
+#      If it says "Driver not connected" or "Data stale", read `journalctl -u nut-driver@ups -n 30`.
+#      Typical causes: wrong vendorid/productid, or the USB cable in a different port. The driver
+#      "selected the Voltronic-QS protocol by itself" on my unit; you should see that in
+#      the journal. If it picks nothing or errors, stop here: this script cannot help.
+#   h) Optional, shut-down-on-outage. Not needed to mute the beeper. It needs upsmon.conf,
+#      a monitor user and a decision about timing, so do it separately and test with a short plug-pull.
+#
+# STEPS
+#   1. Check the UPS supports it (read-only; &lt;upsname&gt; is the name in ups.conf, often "ups"):
+#        upsc &lt;upsname&gt;@localhost ups.beeper.status 2&gt;/dev/null     # expect: enabled
+#        upscmd -l &lt;upsname&gt;@localhost 2&gt;/dev/null | grep -i beep   # expect: beeper.toggle
+#      If either is missing, this will not work. Use the front-panel button instead.
+#   2. Copy this file to the server and run it:   sudo bash ups-beeper-off.sh [upsname]
+#      The UPS name defaults to "ups".
+#   3. Expected end of output:
+#        toggle rc=0
+#        beeper status after: disabled
+#        upsd.users restored: 0 tmpbeeper entries (expect 0)
+#   4. Test it: pull the UPS plug from the wall for 10 to 15 seconds and listen. Some units
+#      still sound a low-battery or fault alarm that this cannot mute, and some reset the
+#      buzzer to on after a full shutdown and power-cycle. If it comes back, run this again.
+#
+# WHAT IT CHANGES: /etc/nut/upsd.users is edited for a few seconds and restored from a backup
+# (the backup stays in /root as upsd.users.bak-&lt;date&gt;). nut-server is reloaded twice,
+# which does not drop connected clients.
+#
+# ROLLBACK if the script is killed halfway and "tmpbeeper" is left in the file:
+#   cp -a /root/upsd.users.bak-&lt;date&gt; /etc/nut/upsd.users &amp;&amp; systemctl reload nut-server.service
+
+set -u
+UPS="${1:-ups}"
+TARGET="$UPS@localhost"
+
+[ "$(id -u)" -eq 0 ] || { echo "STOP: run as root (sudo bash $0)" &gt;&amp;2; exit 1; }
+
+F=""
+for c in /etc/nut/upsd.users /etc/ups/upsd.users; do [ -f "$c" ] &amp;&amp; F="$c" &amp;&amp; break; done
+[ -n "$F" ] || { echo "STOP: cannot find upsd.users in /etc/nut or /etc/ups" &gt;&amp;2; exit 1; }
+
+systemctl cat nut-server.service &gt;/dev/null 2&gt;&amp;1 \
+  || { echo "STOP: no nut-server.service. Reload upsd by hand for your setup." &gt;&amp;2; exit 1; }
+
+# upsc prints an 'Init SSL' banner on stderr; keep stderr out of the value.
+before=$(upsc "$TARGET" ups.beeper.status 2&gt;/dev/null)
+echo "beeper status before: ${before:-&lt;none&gt;}"
+case "$before" in
+  enabled) ;;
+  disabled) echo "Already disabled. Nothing to do."; exit 0 ;;
+  *) echo "STOP: UPS '$UPS' does not report ups.beeper.status. Check the name and driver." &gt;&amp;2; exit 1 ;;
+esac
+
+# The status flag lags the toggle by tens of seconds or more (measured on a PSD1600), so a stale
+# "enabled" right after a toggle looks identical to "toggle failed". Without this check a second
+# run flips the beeper straight back on. Record each toggle and refuse a repeat for 15 minutes.
+STATE=/root/.ups-beeper-toggled
+if [ -f "$STATE" ] &amp;&amp; [ "${FORCE:-}" != "1" ]; then
+  last=$(cat "$STATE" 2&gt;/dev/null); now=$(date +%s)
+  if [ -n "$last" ] &amp;&amp; [ $((now - last)) -lt 900 ]; then
+    echo "STOP: toggled $((now - last)) s ago and the status flag may not have caught up." &gt;&amp;2
+    echo "      Wait 15 minutes and read ups.beeper.status again. FORCE=1 overrides this." &gt;&amp;2
+    exit 1
+  fi
+fi
+
+upscmd -l "$TARGET" 2&gt;/dev/null | grep -q '^beeper.toggle' \
+  || { echo "STOP: beeper.toggle is not offered by this UPS." &gt;&amp;2; exit 1; }
+
+B="/root/upsd.users.bak-$(date +%Y%m%d-%H%M%S)"
+cp -a "$F" "$B" || { echo "STOP: backup failed" &gt;&amp;2; exit 1; }
+echo "backup: $B"
+
+restore() {
+  cp -a "$B" "$F" &amp;&amp; systemctl reload nut-server.service
+}
+trap 'restore' EXIT   # restores on any exit path, including Ctrl-C and errors below
+
+PW=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)
+[ "${#PW}" -ge 16 ] || { echo "STOP: could not generate a password" &gt;&amp;2; exit 1; }
+
+printf '\n[tmpbeeper]\n\tpassword = %s\n\tinstcmds = beeper.toggle\n' "$PW" &gt;&gt; "$F"
+systemctl reload nut-server.service || { echo "STOP: reload failed" &gt;&amp;2; exit 1; }
+sleep 2
+
+upscmd -u tmpbeeper -p "$PW" "$TARGET" beeper.toggle
+rc=$?
+unset PW
+[ "$rc" -eq 0 ] &amp;&amp; date +%s &gt; "$STATE"
+
+# The flag can take minutes to follow the toggle. Wait up to 5 minutes and report how long it took.
+echo "toggle sent; waiting for ups.beeper.status to change (up to 300 s)..."
+after=""
+waited=0
+while [ "$waited" -lt 300 ]; do
+  sleep 5
+  waited=$((waited + 5))
+  after=$(upsc "$TARGET" ups.beeper.status 2&gt;/dev/null)
+  [ "$after" = "disabled" ] &amp;&amp; break
+done
+
+# Restore now (the trap runs it again harmlessly) so the check below reflects the final file.
+restore
+trap - EXIT
+
+echo "toggle rc=$rc"
+echo "beeper status after: ${after:-&lt;none&gt;} (waited ${waited} s)"
+if [ "$after" != "disabled" ]; then
+  echo "WARNING: the flag still reads '${after:-&lt;none&gt;}' after ${waited} s. The real state is unknown." &gt;&amp;2
+  echo "         Do NOT run this again for 15 minutes. Read ups.beeper.status later; if it is" &gt;&amp;2
+  echo "         still enabled after that, the toggle did not take." &gt;&amp;2
+fi
+echo "upsd.users restored: $(grep -c tmpbeeper "$F") tmpbeeper entries (expect 0)"
+
+# UNDO (turn the beeper back on): add the same [tmpbeeper] block by hand, reload, then
+#   upscmd -u tmpbeeper -p '&lt;pw&gt;' &lt;upsname&gt;@localhost beeper.toggle
+# and restore upsd.users from the backup again.
+UPSBEEPER_EOF
+chmod +x /root/ups-beeper-off.sh
+bash -n /root/ups-beeper-off.sh &amp;&amp; echo "script saved, syntax OK"</pre></div>
+
+<p>Run it:</p>
+<div class="codewrap"><button class="copy">Copy</button><pre>bash /root/ups-beeper-off.sh</pre></div>
+
+<h2><span class="step">3</span>What you should see</h2>
+<div class="codewrap"><pre>beeper status before: enabled
+backup: /root/upsd.users.bak-20261211-120000
+OK
+toggle sent; waiting for ups.beeper.status to change (up to 300 s)...
+toggle rc=0
+beeper status after: <span class="out">disabled</span> (waited 20 s)
+upsd.users restored: 0 tmpbeeper entries (expect 0)</pre></div>
+<p>The status flag takes time to follow the toggle (20 seconds measured on my unit, possibly longer), so the script waits up to five minutes and prints how long it took. It can sit quietly for that long.</p>
+<ul>
+  <li><strong>"Already disabled"</strong>: nothing to do, it was already muted.</li>
+  <li><strong>"STOP: toggled N s ago ..."</strong>: you ran it again within 15 minutes of a toggle. It refuses because the flag may be stale and a second toggle would turn the beeper back on. Wait and read the status.</li>
+  <li><strong>"STOP: ..." (anything else)</strong>: the script refused and changed nothing. Read the message.</li>
+  <li><strong>"WARNING: the flag still reads enabled after 300 s"</strong>: the real state is unknown. Do <strong>not</strong> run the script or the toggle again. Read the status in 15 minutes. If it still says enabled, the toggle did not take; the only proof either way is the plug-pull in step 4.</li>
+  <li>Any <code class="i">Init SSL without certificate database</code> line is harmless.</li>
+</ul>
+
+<h2><span class="step">4</span>Test it</h2>
+<p>Pull the UPS plug from the wall for 10 to 15 seconds and listen, then plug it back in. It should stay quiet. If it beeps:</p>
+<ul>
+  <li>A low-battery or fault alarm may bypass the mute. Only the front panel can change that, if the unit allows it at all.</li>
+  <li>If it was silent but starts again after a full shutdown and power-cycle, the unit resets the buzzer. Re-check with the status command in step 1, and re-run the script if it reads <code class="i">enabled</code>.</li>
+</ul>
+
+<h2>If something goes wrong</h2>
+<div class="card ok">
+  <p><strong>Script killed halfway.</strong> It restores the file itself on any exit, but if you ever find <code class="i">tmpbeeper</code> left in <code class="i">/etc/nut/upsd.users</code>, put the backup back (use the newest file name from <code class="i">ls /root/upsd.users.bak-*</code>):</p>
+</div>
+<div class="codewrap"><button class="copy">Copy</button><pre>ls -1 /root/upsd.users.bak-*
+# then, with the right file name:
+# cp -a /root/upsd.users.bak-YYYYMMDD-HHMMSS /etc/nut/upsd.users &amp;&amp; systemctl reload nut-server.service</pre></div>
+<p>Use <code class="i">systemctl reload nut-server.service</code>, not <code class="i">upsd -c reload</code>. On Proxmox the second one cannot find its PID file.</p>
+<p><strong>Turn the beeper back on:</strong> there is no "enable" command, only the toggle. Add a temporary user the same way the script does, run <code class="i">upscmd -u tmpbeeper -p '&lt;password&gt;' ups@localhost beeper.toggle</code> once, then restore <code class="i">upsd.users</code> from the backup. Check the result with the step 1 status command.</p>
+
+<h2><span class="step">5</span>Optional: shut the node down on a power cut</h2>
+<p>Steps 0 to 4 only read and mute the UPS. This part makes NUT shut Proxmox down cleanly after a set time on battery. It is the same design running on my cluster: a timer starts when the UPS goes on battery, is cancelled if mains returns, and if it fires it runs <code class="i">upsmon -c fsd</code>, which runs <code class="i">shutdown -h +0</code>. Proxmox stops its guests as part of that shutdown.</p>
+
+<div class="card warn">
+  <p><strong>Be honest about what is proven.</strong> On my unit the timer start and cancel has been tested with a 15 second plug-pull. A full shutdown, and the UPS cutting and restoring power afterwards, has <em>not</em> been tested yet. Test it yourself when you can afford the node going down.</p>
+  <p><strong>Choose the delay from real runtime.</strong> This UPS reports no <code class="i">battery.runtime</code>, and <code class="i">battery.charge</code> is only derived from voltage, so neither can be trusted. The delay you pick, plus the time Proxmox needs to stop every guest, must fit inside how long the battery really lasts at your load. If you have not measured that, start short (120 seconds) and lengthen it only after a timed test.</p>
+</div>
+
+<h3>5a. Configure it (paste once, in one root shell)</h3>
+<p>Change <code class="i">ONBATT_SECS</code> first. Run this block <strong>once</strong>: it appends a user to <code class="i">upsd.users</code>, so a second run would add a duplicate. It backs up <code class="i">/etc/nut</code> first.</p>
+<div class="codewrap"><button class="copy">Copy</button><pre class="long">ONBATT_SECS=120    # seconds on battery before shutdown. CHANGE ME, see the warning above.
+
+cp -a /etc/nut /root/nut.bak-shutdown-$(date +%Y%m%d-%H%M%S)
+PW=$(openssl rand -hex 16)
+
+cat &gt;&gt; /etc/nut/upsd.users &lt;&lt;CONF
+
+[upsmon_local]
+  password = $PW
+  upsmon primary
+CONF
+
+cat &gt; /etc/nut/upsmon.conf &lt;&lt;CONF
+MONITOR ups@localhost 1 upsmon_local $PW primary
+MINSUPPLIES 1
+SHUTDOWNCMD "/sbin/shutdown -h +0"
+NOTIFYCMD /usr/sbin/upssched
+POLLFREQ 5
+POLLFREQALERT 5
+HOSTSYNC 20
+DEADTIME 25
+POWERDOWNFLAG /etc/killpower
+NOTIFYFLAG ONBATT SYSLOG+WALL+EXEC
+NOTIFYFLAG ONLINE SYSLOG+WALL+EXEC
+NOTIFYFLAG LOWBATT SYSLOG+WALL
+NOTIFYFLAG FSD SYSLOG+WALL
+NOTIFYFLAG SHUTDOWN SYSLOG+WALL
+NOTIFYFLAG COMMBAD SYSLOG
+NOTIFYFLAG COMMOK SYSLOG
+NOTIFYFLAG NOCOMM SYSLOG
+RBWARNTIME 43200
+NOCOMMWARNTIME 300
+FINALDELAY 5
+CONF
+
+cat &gt; /etc/nut/upssched.conf &lt;&lt;CONF
+CMDSCRIPT /etc/nut/upssched-cmd
+PIPEFN /run/nut/upssched.pipe
+LOCKFN /run/nut/upssched.lock
+AT ONBATT * START-TIMER onbatt-shutdown $ONBATT_SECS
+AT ONLINE * CANCEL-TIMER onbatt-shutdown
+CONF
+
+cat &gt; /etc/nut/upssched-cmd &lt;&lt;'CONF'
+#!/bin/sh
+case "$1" in
+  onbatt-shutdown)
+    logger -t upssched-cmd "UPS on battery past the limit: starting shutdown (FSD)"
+    /usr/sbin/upsmon -c fsd
+    ;;
+  *)
+    logger -t upssched-cmd "unknown timer: $1"
+    ;;
+esac
+CONF
+
+chown root:nut /etc/nut/upsd.users /etc/nut/upsmon.conf /etc/nut/upssched.conf /etc/nut/upssched-cmd
+chmod 640 /etc/nut/upsd.users /etc/nut/upsmon.conf /etc/nut/upssched.conf
+chmod 750 /etc/nut/upssched-cmd
+unset PW
+
+systemctl enable nut-monitor.service
+systemctl restart nut-server.service nut-monitor.service
+sleep 5
+echo "server=$(systemctl is-active nut-server.service) monitor=$(systemctl is-active nut-monitor.service)"
+upsc -c ups@localhost 2&gt;/dev/null</pre></div>
+<p>Expect <code class="i">server=active monitor=active</code> and a client address (127.0.0.1) from the last command. If <code class="i">monitor</code> is not active, read <code class="i">journalctl -u nut-monitor -n 30</code>.</p>
+
+<h3>5b. Test the timer (no shutdown)</h3>
+<p>Pull the UPS plug from the wall, and within a few seconds run this in a second shell. Then plug it back in before your <code class="i">ONBATT_SECS</code> runs out. If it does not come back in time, the node shuts down for real.</p>
+<div class="codewrap"><button class="copy">Copy</button><pre>upsc ups@localhost ups.status 2&gt;/dev/null; pgrep -a upssched; ls /run/nut/</pre></div>
+<p>While on battery you should see <code class="i">OB</code> in the status, an <code class="i">upssched</code> process and <code class="i">upssched.pipe</code> in <code class="i">/run/nut/</code>. After mains returns, the status goes back to <code class="i">OL</code> and the <code class="i">upssched</code> process exits within about 15 seconds without firing. NUT 2.8.1 writes no "timer started" lines to the journal, so this check is the proof. The status line should also show <code class="i">OB</code> for the whole outage, not only briefly.</p>
+
+<h3>5c. Test a real shutdown (when you are ready)</h3>
+<p>The only honest test is to let it fire. Stop or migrate anything important first, set <code class="i">ONBATT_SECS</code> short, pull the plug and leave it out. The node should shut down cleanly after the delay and its guests should stop in order. Do this when you can power the node on by hand afterwards.</p>
+
+<h3>5d. Optional: make the UPS cut and restore power after the shutdown</h3>
+<p>Without this, after a clean shutdown the UPS keeps feeding the dead node until its battery runs flat, and the node only restarts if the BIOS powers it on when AC returns. To have the UPS cut its output after the shutdown and restore it when mains is back, add these two lines to the <code class="i">[ups]</code> block in <code class="i">/etc/nut/ups.conf</code> and restart the driver (<code class="i">systemctl restart nut-driver.target</code>):</p>
+<div class="codewrap"><button class="copy">Copy</button><pre>  offdelay = 60
+  ondelay = 180</pre></div>
+<p><code class="i">ondelay</code> must be a multiple of 60 with this driver, because the protocol counts the return delay in minutes. Also set the BIOS to <strong>power on after AC loss</strong>. This is untested end to end even on my unit, so treat it as an experiment and be ready to power the node on by hand. Debian's NUT package already installs the shutdown hook that tells the UPS to cut power, and <code class="i">POWERDOWNFLAG /etc/killpower</code> in the config above arms it.</p>
+
+<h3>More than one node, or a NAS</h3>
+<p>The config above is for one node monitoring its own UPS. With several machines on one UPS, the node with the USB cable becomes the NUT server (<code class="i">MODE=netserver</code>, <code class="i">LISTEN</code> on its LAN address) and the others become clients (<code class="i">MODE=netclient</code>, <code class="i">MONITOR ups@serverip 1 user password secondary</code>). The server shuts down last. Use the Claude prompt below for that, since it depends on your layout.</p>
+
+<h2><span class="step">6</span>Let Claude Code do it for you (cheaper than chatting)</h2>
+<p>If you use Claude Code on the node, paste this as your first message. It carries every fact and gotcha above, so Claude does not have to rediscover them, and it makes Claude stop for your approval before each change. Put <code class="i">ups-beeper-off.sh</code> and this page in the folder you run it from.</p>
+<div class="codewrap"><button class="copy">Copy</button><pre class="long">
+You are helping me on a Proxmox VE node (Debian). I have a PowerShield Defender 1600 (PSD1600) UPS plugged in by USB. I want two things:
+
+1. NUT installed and talking to the UPS, using the nutdrv_qx driver (it uses the Voltronic-QS protocol).
+2. The UPS beeper muted, and the node shut down cleanly after a set time on battery.
+
+Reference files in this folder: ups-beeper-off.sh (mutes the beeper) and ups-beeper-off.html (the same steps with the exact configs). Read ups-beeper-off.sh first. Its header has the working NUT config. Use those configs. Do not invent your own.
+
+Facts from one working install of this model (NUT 2.8.1, Proxmox 9). Verify each against my machine:
+- USB ID is 0665:5161 (a Cypress USB-to-serial bridge). Check mine with lsusb.
+- ups.conf: driver = nutdrv_qx, port = auto, vendorid = 0665, productid = 5161.
+- upsc prints an "Init SSL without certificate database" line on stderr. Never merge stderr into a value you compare.
+- upsd -c reload does NOT work here (no PID file). Use systemctl reload nut-server.service.
+- The beeper command is beeper.toggle only. It flips the state. Always read ups.beeper.status first, never toggle blind. The status flag lags one driver poll behind the toggle.
+- The unit reports no battery.runtime and battery.charge is only derived from voltage. Do not trust either for shutdown decisions. Shut down on time spent on battery instead.
+- With nutdrv_qx, ondelay is counted in minutes, so it must be a multiple of 60.
+
+Rules:
+- Diagnose before changing anything. Start read-only: lsusb, dpkg -l nut, systemctl status for the nut units, upsc ups@localhost. Tell me what you found before writing anything.
+- Back up /etc/nut before any edit (cp -a /etc/nut /root/nut.bak-DATE). Show me each file you are about to write and wait for my yes.
+- Never print, log or store passwords in chat. Generate them with openssl rand -hex 16 and write them only into the NUT config files (mode 0640, owner root:nut).
+- Give me a rollback for every change.
+- Do not touch anything outside /etc/nut and the nut systemd units. Do not reboot or shut down the node without asking first.
+- Stop and ask if anything does not match the facts above, for example a different USB ID, a driver that fails to start, or a UPS name other than "ups".
+
+Plan, with a stop and my approval before each step:
+A. Read-only survey (above). Report.
+B. Install nut and set MODE=standalone. Write ups.conf and upsd.conf (LISTEN 127.0.0.1 only). Start the driver and server. Prove it with upsc ups@localhost showing ups.status: OL. If it does not, read journalctl -u nut-driver@ups and stop.
+C. Mute the beeper using ups-beeper-off.sh. Confirm ups.beeper.status reads disabled afterwards.
+D. Set up shutdown on a power cut: a upsmon user with "upsmon primary", upsmon.conf, and upssched so a timer starts on ONBATT and is cancelled on ONLINE. When it fires it runs upsmon -c fsd, which runs shutdown -h +0. Ask me what ON-battery delay to use. Explain that the delay plus the time Proxmox needs to stop all guests must fit inside the real battery runtime, which I have not measured, so start conservative. Show me the files first.
+E. Test the timer only, not a real shutdown: with my say-so I pull the UPS mains plug for 15 seconds. While it is out, check pgrep -a upssched and ls /run/nut/ (NUT 2.8.1 does not log timer start or cancel in the journal). Mains back must cancel it. Then give me a plain-text summary of what was configured, the backup locations, and every rollback command.
+
+Do not run a real full shutdown test until I say so. If anything looks risky, ask first.
+</pre></div>
+
+<footer>The script file keeps these same instructions in its header comment, so it is self-explanatory if you save it on its own.</footer>
+</main>
+<script>
+document.querySelectorAll('button.copy').forEach(function (b) {
+  b.addEventListener('click', function () {
+    var pre = b.parentElement.querySelector('pre');
+    navigator.clipboard.writeText(pre.innerText).then(function () {
+      var t = b.textContent; b.textContent = 'Copied'; setTimeout(function () { b.textContent = t; }, 1400);
+    });
+  });
+});
+</script>
+</body>
+</html>
